@@ -6,6 +6,13 @@ Live TNA (Time & Action) board for order follow-up, hosted on GitHub Pages.
 - `data.enc.json`: order data, **encrypted** (AES-256-GCM, key from PBKDF2-SHA256). Unreadable without the password.
 - `tools/board.mjs`: encrypt / decrypt the data
 
+## Live data from Google Sheet
+
+If `feeds` is set in the encrypted data (`orders`, `tna`, `milestones`: "Publish to web" CSV links of the
+Orders, TNA Tracker and Milestones tabs), the board reads those tabs live and computes statuses itself.
+The links are stored only inside the encrypted file. PO details and photos still come from the encrypted file.
+If the sheet can't be reached, the board shows the last saved copy.
+
 ## Updating data
 
 ```bash

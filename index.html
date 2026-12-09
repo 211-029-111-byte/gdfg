@@ -175,7 +175,7 @@ footer{color:var(--mute);font-size:11px;text-align:center;padding:10px 0 0}
 
 <script>
 const TZ='Asia/Dhaka', ITER=250000, LS='ofb_key_v1';
-let RAW=null, DATA=null, KEY=null, SALT=null, VIEW='stream', STATUS='';
+let RAW=null, DATA=null, KEY=null, SALT=null, VIEW='stream', STATUS='', FEED_STATE='';
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 const b64=u=>btoa(String.fromCharCode(...new Uint8Array(u)));
@@ -217,16 +217,53 @@ async function refresh(){
   catch(_){show();}
 }
 function logout(){try{localStorage.removeItem(LS);}catch(_){}RAW=null;DATA=null;KEY=null;SALT=null;document.getElementById('main').style.display='none';document.getElementById('lock').style.display='grid';document.getElementById('pw').value='';}
-function show(){
-  DATA=compute(RAW);
+async function show(){
+  document.getElementById('upd').textContent='Loading live data...';
+  DATA=compute(await withFeeds(RAW));
   document.getElementById('lock').style.display='none';document.getElementById('main').style.display='block';
   const b=document.getElementById('fBuyer'),cur=b.value;
   b.innerHTML='<option value="">All buyers</option>'+[...new Set(DATA.orders.map(o=>o.buyer))].sort().map(x=>'<option'+(x===cur?' selected':'')+'>'+esc(x)+'</option>').join('');
   fillStyles();
-  document.getElementById('upd').textContent='Today '+fmt(DATA.today)+'  ·  data updated '+DATA.updated;
+  document.getElementById('upd').textContent='Today '+fmt(DATA.today)+'  ·  '+(FEED_STATE==='live'?'live from Google Sheet, checked '+DATA.updated:FEED_STATE==='offline'?'Google Sheet not reachable, showing saved copy from '+DATA.updated:'data updated '+DATA.updated);
   document.getElementById('foot').textContent=(RAW.company||'')+'  ·  data is encrypted  ·  board refreshes every 5 minutes';
   render();
 }
+
+
+/* ---------- live feed from the published Google Sheet tabs ---------- */
+function parseCSV(t){const rows=[];let r=[],f='',q=false;
+  for(let i=0;i<t.length;i++){const c=t[i];
+    if(q){if(c==='"'){if(t[i+1]==='"'){f+='"';i++;}else q=false;}else f+=c;}
+    else if(c==='"')q=true;else if(c===','){r.push(f);f='';}
+    else if(c==='\n'){r.push(f);rows.push(r);r=[];f='';}else if(c!=='\r')f+=c;}
+  if(f!==''||r.length){r.push(f);rows.push(r);}return rows;}
+const MONI={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+function iso(s){s=String(s||'').trim();if(!s)return '';
+  if(/^\d{4}-\d\d-\d\d/.test(s))return s.slice(0,10);
+  let m=s.match(/^(\d{1,2})[-\s\/]([A-Za-z]{3})[A-Za-z]*[-\s\/,]*(\d{2,4})$/);
+  if(m){const y=m[3].length===2?2000+Number(m[3]):Number(m[3]);return y+'-'+String(MONI[m[2].toLowerCase()]).padStart(2,'0')+'-'+m[1].padStart(2,'0');}
+  m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if(m)return m[3]+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0');
+  return '';}
+async function getCSV(u){const r=await fetch(u+(u.indexOf('?')<0?'?':'&')+'t='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('feed '+r.status);return parseCSV(await r.text());}
+async function withFeeds(raw){
+  const F=raw.feeds;if(!F||!F.orders||!F.tna||!F.milestones){FEED_STATE='';return raw;}
+  try{
+    const [o,t,m]=await Promise.all([getCSV(F.orders),getCSV(F.tna),getCSV(F.milestones)]);
+    const ms=m.slice(1).filter(r=>r[1]).map(r=>({name:r[1],days:Number(r[2])||0,stream:r[5]||'',resp:r[3]||'',rule:String(r[6]||'').replace(/^RULE:\s*/,'')}));
+    const extra={};(raw.orders||[]).forEach(x=>extra[x.id]=x);
+    const tasks={};t.slice(1).filter(r=>r[0]&&r[3]).forEach(r=>{
+      const a=String(r[5]||'').trim(),ai=iso(a);
+      (tasks[r[0]]=tasks[r[0]]||[]).push({m:r[3],actual:a?(ai||'done'):'',plan:iso(r[4]),resp:r[8]||'',remark:r[9]||''});});
+    const orders=o.slice(1).filter(r=>r[0]).map(r=>{const x=extra[r[0]]||{};
+      return {id:r[0],buyer:r[1],style:r[2],pcd:iso(r[3])||null,po:r[10],product:r[11]||x.product||'',qty:Number(String(r[12]).replace(/,/g,''))||0,
+        orderDate:iso(r[13]),merchandiser:r[14],firstDdp:iso(r[16]),lastDdp:iso(r[17]),colorsText:r[18]||'',
+        photo:x.photo||driveThumb(r[19]),note:x.note||'',pos:x.pos||[],tasks:tasks[r[0]]||[]};});
+    FEED_STATE='live';
+    return Object.assign({},raw,{milestones:ms.length?ms:raw.milestones,orders,updatedAt:new Date().toISOString()});
+  }catch(e){FEED_STATE='offline';return raw;}
+}
+function driveThumb(l){const m=String(l||'').match(/[-\w]{25,}/);return m?'https://drive.google.com/thumbnail?id='+m[0]+'&sz=w400':'';}
 
 /* ---------- TNA logic (same rules as the TNA sheet) ---------- */
 const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -255,7 +292,7 @@ function compute(raw){
     });
     const status=pcd==null?'PCD PENDING':pcdDone?'IN PRODUCTION':delayed?'BEHIND':dueSoon?'ACTION DUE':'ON TRACK';
     const ddps=(o.pos||[]).map(p=>p.ddp).sort();
-    const colors=[...new Set((o.pos||[]).map(p=>p.color))];
+    let colors=[...new Set((o.pos||[]).map(p=>p.color))];if(!colors.length&&o.colorsText){const m=String(o.colorsText).match(/\d{5,}/g);colors=m||[o.colorsText];}
     return {id:o.id,buyer:o.buyer,style:o.style,product:o.product||'',note:o.note||'',pcd:pcd!=null?fmt(pcd):'TBC',daysToPcd:pcd!=null?String(pcd-today):'',
       status,delayed,dueSoon,done,total,pct:total?Math.round(done/total*100):0,nextMilestone:next?next[0]:'',nextDue:next?fmt(next[1]):'',
       qty:Number(o.qty||0).toLocaleString(),firstDdp:ddps.length?fmt(ddps[0]):(o.firstDdp?fmt(o.firstDdp):''),lastDdp:ddps.length?fmt(ddps[ddps.length-1]):(o.lastDdp?fmt(o.lastDdp):''),
