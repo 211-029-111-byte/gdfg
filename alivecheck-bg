@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# alivecheck-bg - run alivecheck in the background, so it keeps going after you
+# close the terminal or the SSH window. One background run at a time.
+#
+#   alivecheck-bg domains.txt [results-folder] [alivecheck options]   start (or resume)
+#   alivecheck-bg status    show progress (or the final summary)
+#   alivecheck-bg watch     live view (leave it running with Ctrl+B then D)
+#   alivecheck-bg stop      stop safely; start again later to resume
+set -euo pipefail
+
+SESSION=alivecheck
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/alivecheck-bg"
+mkdir -p "$STATE"
+
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+have_tmux() { command -v tmux >/dev/null 2>&1; }
+running_tmux() { have_tmux && tmux has-session -t "$SESSION" 2>/dev/null; }
+running_pid() { [ -s "$STATE/pid" ] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; }
+last_out() { [ -f "$STATE/out" ] && cat "$STATE/out"; }
+
+case "${1:-}" in
+"" | -h | --help)
+	usage
+	exit 0
+	;;
+status)
+	if running_tmux; then
+		tmux capture-pane -p -J -t "$SESSION" | grep -v '^[[:space:]]*$' | tail -n 6
+		echo
+		echo "running (tmux session '$SESSION'). Live view: alivecheck-bg watch"
+	elif running_pid; then
+		tail -n 6 "$(last_out)/run.log"
+		echo
+		echo "running (pid $(cat "$STATE/pid")). Log: $(last_out)/run.log"
+	else
+		echo "not running."
+		out="$(last_out || true)"
+		if [ -n "$out" ] && [ -f "$out/run.log" ]; then
+			echo "last run ($out):"
+			tail -n 18 "$out/run.log"
+		fi
+	fi
+	exit 0
+	;;
+watch)
+	if running_tmux; then
+		echo "Leave it running with Ctrl+B then D. (Ctrl+C would stop it.)"
+		sleep 2
+		exec tmux attach -t "$SESSION"
+	elif running_pid; then
+		echo "Showing the log; Ctrl+C here only closes this view."
+		exec tail -f "$(last_out)/run.log"
+	fi
+	echo "not running."
+	exit 1
+	;;
+stop)
+	if running_tmux; then
+		tmux send-keys -t "$SESSION" C-c
+	elif running_pid; then
+		kill -TERM "$(cat "$STATE/pid")"
+	else
+		echo "not running."
+		exit 0
+	fi
+	echo "stopping... progress is saved. Start it again with the same command to resume."
+	exit 0
+	;;
+esac
+
+in="$1"
+shift
+if [ ! -f "$in" ]; then
+	echo "error: file not found: $in" >&2
+	exit 1
+fi
+out="results"
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+	out="$1"
+	shift
+fi
+if ! command -v alivecheck >/dev/null 2>&1; then
+	echo "error: alivecheck is not installed (run: sudo bash install-alivecheck.sh)" >&2
+	exit 1
+fi
+if running_tmux || running_pid; then
+	echo "alivecheck is already running in the background:"
+	"$0" status
+	exit 1
+fi
+
+mkdir -p "$out"
+in="$(realpath "$in")"
+out="$(realpath "$out")"
+echo "$out" >"$STATE/out"
+: >"$STATE/pid"
+
+if have_tmux; then
+	runner="$STATE/run.sh"
+	{
+		echo '#!/usr/bin/env bash'
+		printf 'alivecheck -i %q -o %q' "$in" "$out"
+		for a in "$@"; do printf ' %q' "$a"; done
+		# tee -i: Ctrl+C must reach alivecheck only, so it can save and stop cleanly
+		printf ' 2>&1 | tee -ai %q\n' "$out/run.log"
+	} >"$runner"
+	tmux new-session -d -s "$SESSION" -x 220 -y 50 "bash $(printf %q "$runner")"
+	echo "started in the background (tmux session '$SESSION')."
+else
+	nohup alivecheck -i "$in" -o "$out" "$@" >>"$out/run.log" 2>&1 </dev/null &
+	echo $! >"$STATE/pid"
+	echo "started in the background (pid $!)."
+fi
+cat <<EOF
+  progress:   alivecheck-bg status
+  live view:  alivecheck-bg watch
+  stop:       alivecheck-bg stop   (run the same start command again to resume)
+  results:    $out/alive.txt  and  $out/dead.txt
+EOF
