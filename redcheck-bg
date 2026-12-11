@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# redcheck-bg - run redcheck in the background, so it keeps going after you
+# close the terminal or the SSH window. One background run at a time.
+#
+#   redcheck-bg -i domains.txt -p urls.txt [more redcheck options]   start (or resume)
+#   redcheck-bg status    progress (or how the last run ended)
+#   redcheck-bg watch     live view with the progress bar (leave with Ctrl+B then D)
+#   redcheck-bg stop      stop safely; start again later to resume
+set -euo pipefail
+
+SESSION=redcheck
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/redcheck-bg"
+mkdir -p "$STATE"
+
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+have_tmux() { command -v tmux >/dev/null 2>&1; }
+tmux_session() { have_tmux && tmux has-session -t "$SESSION" 2>/dev/null; }
+tmux_busy() { tmux_session && [ "$(cat "$STATE/state" 2>/dev/null)" = running ]; }
+pid_busy() { [ -s "$STATE/pid" ] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; }
+last_out() { [ -f "$STATE/out" ] && cat "$STATE/out"; }
+
+case "${1:-}" in
+"" | -h | --help)
+	usage
+	exit 0
+	;;
+status)
+	if tmux_session; then
+		tmux capture-pane -p -J -t "$SESSION" | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -n 8
+		echo
+		if tmux_busy; then echo "running. Live view: redcheck-bg watch"; else echo "finished (window kept open: redcheck-bg watch)"; fi
+	elif pid_busy; then
+		tail -n 6 "$(last_out)/run.log"
+		echo
+		echo "running (pid $(cat "$STATE/pid")). Log: $(last_out)/run.log"
+	else
+		echo "not running."
+		out="$(last_out || true)"
+		if [ -n "$out" ] && [ -f "$out/summary.txt" ]; then cat "$out/summary.txt"; fi
+	fi
+	exit 0
+	;;
+watch)
+	if tmux_session; then
+		echo "Leave it running with Ctrl+B then D. (Ctrl+C would stop it.)"
+		sleep 2
+		exec tmux attach -t "$SESSION"
+	elif pid_busy; then
+		echo "Showing the log; Ctrl+C here only closes this view."
+		exec tail -f "$(last_out)/run.log"
+	fi
+	echo "not running."
+	exit 1
+	;;
+stop)
+	if tmux_busy; then
+		tmux send-keys -t "$SESSION" C-c
+	elif pid_busy; then
+		kill -TERM "$(cat "$STATE/pid")"
+	else
+		echo "not running."
+		exit 0
+	fi
+	echo "stopping... progress is saved. Start it again with the same command to resume."
+	exit 0
+	;;
+esac
+
+if ! command -v redcheck >/dev/null 2>&1; then
+	echo "error: redcheck is not installed (run: sudo bash install-redcheck.sh)" >&2
+	exit 1
+fi
+if tmux_busy || pid_busy; then
+	echo "redcheck is already running in the background:"
+	"$0" status
+	exit 1
+fi
+if tmux_session; then tmux kill-session -t "$SESSION"; fi # an old, finished window
+
+# find the output folder (-o) so status/stop know where to look
+out="redcheck-results"
+args=("$@")
+for ((k = 0; k < ${#args[@]}; k++)); do
+	case "${args[$k]}" in
+	-o | --o) out="${args[$((k + 1))]:-$out}" ;;
+	-o=* | --o=*) out="${args[$k]#*=}" ;;
+	esac
+done
+mkdir -p "$out"
+out="$(realpath "$out")"
+echo "$out" >"$STATE/out"
+: >"$STATE/pid"
+
+if have_tmux; then
+	runner="$STATE/run.sh"
+	{
+		echo '#!/usr/bin/env bash'
+		printf 'cd %q\n' "$PWD"
+		printf 'echo running >%q\n' "$STATE/state"
+		printf 'redcheck'
+		for a in "$@"; do printf ' %q' "$a"; done
+		echo
+		printf 'echo finished >%q\n' "$STATE/state"
+		echo 'echo; echo "redcheck has stopped. Press Enter to close this window."; read -r _'
+	} >"$runner"
+	tmux new-session -d -s "$SESSION" -x 200 -y 50 "bash $(printf %q "$runner")"
+	echo "started in the background (tmux session '$SESSION')."
+else
+	nohup redcheck -plain "$@" >>"$out/run.log" 2>&1 </dev/null &
+	echo $! >"$STATE/pid"
+	echo "started in the background (pid $!)."
+fi
+cat <<EOF
+  progress:   redcheck-bg status
+  live view:  redcheck-bg watch
+  stop:       redcheck-bg stop   (run the same start command again to resume)
+  matches:    $out/redpath.txt
+EOF
